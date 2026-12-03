@@ -1,6 +1,14 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
-import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type {
+  ActionResult,
+  EntryRow,
+  OverviewResult,
+  PageResult,
+  RelabelOrder,
+  LabelLookup,
+  SampleSpecimenRegister,
+} from '@/data/types'
 
 export { moduleMeta }
 
@@ -66,5 +74,91 @@ export async function downloadEntries(
 export async function loadOverview(): Promise<OverviewResult> {
   const response = await request('/api/overview')
   if (!response.ok) throw new Error('运营概览读取失败')
+  return await response.json()
+}
+
+// ---- 标本多选更签 ----
+
+export type RelabelSelection = {
+  id: number
+  oldLabel?: string
+}
+
+export async function createRelabelOrder(
+  sourceSample: string,
+  selections: RelabelSelection[],
+  remark = '',
+): Promise<ActionResult & { entry?: RelabelOrder }> {
+  const values: Record<string, unknown> = {
+    来源样本: sourceSample,
+    items: selections.map((item) => ({
+      标本id: item.id,
+      旧标签号: item.oldLabel || '',
+    })),
+    附注: remark,
+  }
+  const response = await request('/api/specimen/relabel-orders', {
+    method: 'POST',
+    body: JSON.stringify({ values }),
+  })
+  return await response.json()
+}
+
+export async function issueRelabelOrder(
+  orderId: number,
+  specimenIds: number[] = [],
+): Promise<ActionResult & { entry?: RelabelOrder }> {
+  const response = await request(`/api/specimen/relabel-orders/${orderId}/issue`, {
+    method: 'POST',
+    body: JSON.stringify({ specimen_ids: specimenIds }),
+  })
+  return await response.json()
+}
+
+export async function resumeRelabelOrder(
+  orderId: number,
+): Promise<ActionResult & { entry?: RelabelOrder }> {
+  const response = await request(`/api/specimen/relabel-orders/${orderId}/resume`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+  return await response.json()
+}
+
+export async function getRelabelOrder(orderId: number): Promise<RelabelOrder> {
+  const response = await request(`/api/specimen/relabel-orders/${orderId}`)
+  if (!response.ok) throw new Error('更签单读取失败')
+  return await response.json()
+}
+
+export async function listRelabelOrders(
+  sourceSample = '',
+): Promise<RelabelOrder[]> {
+  const query = new URLSearchParams()
+  if (sourceSample) query.set('source_sample', sourceSample)
+  const response = await request(`/api/specimen/relabel-orders?${query}`)
+  if (!response.ok) throw new Error('更签单读取失败')
+  const payload: PageResult = await response.json()
+  return payload.items as unknown as RelabelOrder[]
+}
+
+export async function lookupLabel(labelNo: string): Promise<LabelLookup> {
+  const response = await request(
+    `/api/specimen/labels/${encodeURIComponent(labelNo)}`,
+  )
+  if (response.status === 404) {
+    throw new Error(`未找到标签 ${labelNo}`)
+  }
+  if (!response.ok) throw new Error('旧标签查询失败')
+  return await response.json()
+}
+
+export async function sampleSpecimenRegister(
+  sampleNo: string,
+): Promise<SampleSpecimenRegister> {
+  const response = await request(
+    `/api/sample/${encodeURIComponent(sampleNo)}/specimen-register`,
+  )
+  if (!response.ok) throw new Error('样本标本更签登记读取失败')
   return await response.json()
 }

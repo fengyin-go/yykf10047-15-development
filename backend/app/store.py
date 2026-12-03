@@ -15,6 +15,9 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        # Nested edit_many joins the outer transaction instead of opening a second
+        # write lock, which SQLite would reject while the outer lock is held.
+        self.depth = ContextVar("workbench_transaction_depth", default=0)
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -32,17 +35,58 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        with self.edit_many(module) as records:
+            yield records[module]
+
+    @contextmanager
+    def edit_many(self, *modules):
+        """Open one write transaction over several modules.
+
+        All listed module snapshots are loaded under the same ``BEGIN IMMEDIATE``
+        lock, so a cross-module operation (for example issuing a label and syncing
+        the sample hand-over list) commits or rolls back as one unit.
+
+        Nested calls reuse the active transaction: every module they touch is
+        loaded into the outer snapshot, and all writes commit with the outer block.
+        """
+        names = list(dict.fromkeys(modules))
+        active = self.active.get()
+        depth = self.depth.get()
+        if active is not None and depth > 0:
+            db, records = active
+            token = self.depth.set(depth + 1)
+            try:
+                for name in names:
+                    if name not in records:
+                        db.execute(
+                            "INSERT OR IGNORE INTO modules VALUES (?,?)",
+                            (name, json.dumps([], ensure_ascii=False)),
+                        )
+                        records[name] = self.read(db, name)
+                yield records
+            finally:
+                self.depth.reset(token)
+            return
+
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
-            try:
-                yield
+            for name in names:
                 db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
+                    "INSERT OR IGNORE INTO modules VALUES (?,?)",
+                    (name, json.dumps([], ensure_ascii=False)),
                 )
+            records = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, records))
+            depth_token = self.depth.set(1)
+            try:
+                yield records
+                for name, rows in records.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(rows, ensure_ascii=False), name),
+                    )
             finally:
+                self.depth.reset(depth_token)
                 self.active.reset(token)
 
     @staticmethod
@@ -58,8 +102,10 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            if module in records:
+                return records[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
